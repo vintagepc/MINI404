@@ -390,12 +390,9 @@ static void enet_write(void *opaque, hwaddr addr,
         case DMA_CONTROL:
             s->regs[DMA_CONTROL] = value;
             /*
-             * RX (re)started. A frame eth_rx held (returned 0) leaves the net
-             * layer's receiver disabled until a flush. After a guest reset the
-             * firmware starts the DMA with a fresh ring and never writes the RX
-             * poll-demand (it does that only on RBUS), so without this flush the
-             * held frames - and everything after them - are never delivered:
-             * the guest's DHCP never completes after a reset taken mid-transfer.
+                Once eth_rx is held, a flush is required to receive queued packets. 
+                FW never issues a poll demand after a guest reset, leaving it unable to 
+                receive packets. Flush here to release the queue on DMA start.
              */
             if (value & DMA_CONTROL_SR) {
                 qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -451,16 +448,12 @@ static ssize_t eth_rx(NetClientState *nc, const uint8_t *buf, size_t size)
     stm32f4xx_eth_read_desc(s, &bd, 1);
     if ((bd.ctl_stat & 0x80000000) == 0) {
         /*
-         * The guest owns no RX descriptor (the ring is full). Signal RX-buffer-
-         * unavailable, as the hardware does, and HOLD the frame by returning 0:
-         * the net layer re-offers it once the guest frees a descriptor and pokes
-         * the RX poll-demand (the firmware does that after seeing RBUS/RU). The
-         * previous code returned the frame length here, which told the net layer
-         * the frame had been received and so dropped it - and with only 4 RX
-         * descriptors a short burst (e.g. a fragmented datagram) was lost
-         * silently, which can make a vulnerable firmware build look like it
-         * survived. This path is also reached on the flush, where a still-full
-         * ring must re-queue the frame rather than drop it.
+            Hold the RX queue if the ringbuffer is full. There are only 4 RX 
+            descriptors and a packet burst can overrun them and get lost. Set 
+            the relevant status bits and return 0 to QEMU's net subsystem. 
+            It will be re-delivered once there is space; the FW will issue a poll
+            demand after seeing RBUS/RU and cause a flush. This is also in the flush
+            path so that a frame is re-queued if there isn't a free descriptor yet.
          */
         s->regs[DMA_STATUS] |= DMA_STATUS_RU | DMA_STATUS_AIS;
         ret = 0;
@@ -468,13 +461,10 @@ static ssize_t eth_rx(NetClientState *nc, const uint8_t *buf, size_t size)
     }
 
     /*
-     * Never write past the descriptor's receive buffer (RDES1 RBS1, 13 bits).
-     * A frame larger than the buffer would corrupt guest RAM. The legacy HAL
-     * the firmware uses (GetReceivedFrame_IT) does not check the descriptor
-     * error-summary bit, so flagging the frame errored would not stop it being
-     * processed with a bogus length; drop it instead, leaving the descriptor
-     * owned by the DMA for the next frame. Normal frames are <= ETH_RX_BUF_SIZE,
-     * so this only guards against a malformed over-size injection.
+        Drop frames that exceed the guest buffer size (RDES1 RBS1) and would cause
+        buffer-overflow-corruption. The STM32 HAL in the FW ignores the error bit and 
+        would still try to process the frame. Normal frames are <= ETH_RX_BUF_SIZE for 
+        well-behaved remotes.
      */
     if (size > (bd.buffer1_size & 0x1fff)) {
         /* Discard without touching guest RAM or the descriptor. Not counted in
