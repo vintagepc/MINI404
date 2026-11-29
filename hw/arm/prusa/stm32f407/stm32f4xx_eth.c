@@ -372,6 +372,11 @@ static void enet_write(void *opaque, hwaddr addr,
         case DMA_XMT_POLL_DEMAND:
             stm32f4xx_eth_send(s);
             break;
+        case DMA_RCV_POLL_DEMAND:
+            /* Guest refilled the RX ring and resumed the DMA; re-offer any frame
+               eth_rx held (returned 0) because the ring was full. */
+            qemu_flush_queued_packets(qemu_get_queue(s->nic));
+            break;
         case DMA_STATUS:
             s->regs[DMA_STATUS] = s->regs[DMA_STATUS] & ~value;
             break;
@@ -379,6 +384,19 @@ static void enet_write(void *opaque, hwaddr addr,
             s->regs[DMA_RCV_BASE_ADDR] = s->regs[DMA_CUR_RX_DESC_ADDR] = value;
             // Set TU as this causes the STM HAL to flip it and trigger a poll.
             s->regs[DMA_STATUS] |= DMA_STATUS_TU;
+            /* A new ring: re-offer frames held while the old one was full. */
+            qemu_flush_queued_packets(qemu_get_queue(s->nic));
+            break;
+        case DMA_CONTROL:
+            s->regs[DMA_CONTROL] = value;
+            /*
+                Once eth_rx is held, a flush is required to receive queued packets. 
+                FW never issues a poll demand after a guest reset, leaving it unable to 
+                receive packets. Flush here to release the queue on DMA start.
+             */
+            if (value & DMA_CONTROL_SR) {
+                qemu_flush_queued_packets(qemu_get_queue(s->nic));
+            }
             break;
         case DMA_TX_BASE_ADDR:
             s->regs[DMA_TX_BASE_ADDR] = s->regs[DMA_CUR_TX_DESC_ADDR] = value;
@@ -429,7 +447,32 @@ static ssize_t eth_rx(NetClientState *nc, const uint8_t *buf, size_t size)
 
     stm32f4xx_eth_read_desc(s, &bd, 1);
     if ((bd.ctl_stat & 0x80000000) == 0) {
+        /*
+            Hold the RX queue if the ringbuffer is full. There are only 4 RX 
+            descriptors and a packet burst can overrun them and get lost. Set 
+            the relevant status bits and return 0 to QEMU's net subsystem. 
+            It will be re-delivered once there is space; the FW will issue a poll
+            demand after seeing RBUS/RU and cause a flush. This is also in the flush
+            path so that a frame is re-queued if there isn't a free descriptor yet.
+         */
         s->regs[DMA_STATUS] |= DMA_STATUS_RU | DMA_STATUS_AIS;
+        ret = 0;
+        goto out;
+    }
+
+    /*
+        Drop frames that exceed the guest buffer size (RDES1 RBS1) and would cause
+        buffer-overflow-corruption. The STM32 HAL in the FW ignores the error bit and 
+        would still try to process the frame. Normal frames are <= ETH_RX_BUF_SIZE for 
+        well-behaved remotes.
+     */
+    if (size > (bd.buffer1_size & 0x1fff)) {
+        /* Discard without touching guest RAM or the descriptor. Not counted in
+           stats.rx (so an injected-vs-received check stays meaningful); logged
+           as a guest error since a well-formed sender never does this. */
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "stm32f4xx_eth: RX frame of %zu bytes exceeds the "
+                      "descriptor buffer; dropped\n", size);
         ret = size;
         goto out;
     }
