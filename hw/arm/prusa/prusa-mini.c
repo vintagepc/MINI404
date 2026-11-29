@@ -134,6 +134,9 @@ static void prusa_mini_init(MachineState *machine)
     qdev_prop_set_uint32(dev,"flash-size", default_flash_size);
     sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
 	DeviceState* dev_soc = dev;
+    // USB host port power: PE5 high switches VBUS off (active-low switch).
+    qdev_connect_gpio_out(stm32_soc_get_periph(dev_soc, STM32_P_GPIOE), 5,
+        qdev_get_gpio_in_named(stm32_soc_get_periph(dev_soc, STM32_P_USBHS), "vbus-off", 0));
     // We (ab)use the kernel command line to piggyback custom arguments into QEMU.
     // Parse those now.
 
