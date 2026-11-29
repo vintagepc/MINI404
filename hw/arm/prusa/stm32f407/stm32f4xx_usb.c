@@ -1184,19 +1184,16 @@ static void f4xx_usb_cdc_setup(STM32F4xxUSBState *s)
             //STM32F4xx_raise_device_ep_in_irq(s, 0, DIEPMSK_TXFIFOEMPTY);
         break;
 		case DEV_ST_SETCFG:
-			/* The host never completes the IN data stage of the descriptor reads, so IN EP0
-			   is still enabled from GET_DESCRIPTOR. A real host's next SETUP ends that
-			   transfer; clear it so that the status-stage check below only sees an EP0 IN
-			   that the FW armed after this SETUP. */
+			/* The host never completes the IN data stage of the descriptor reads, leaving IN EP0
+			   enabled from GET_DESCRIPTOR. In reality the next SETUP should end that
+			   transfer and clearing it avoids future fallthrough from a stale state */
 			s->dregi[0].DIEPCTL.EPENA = 0;
 		   	f4xx_usb_cdc_send_setup(s, DEV_SETCONF, sizeof(DEV_SETCONF)/sizeof(uint32_t));
             s->device_state++;
 		break;
 		case DEV_ST_SETCFG_WAIT:
-			/* Send no new SETUP before the status stage of this one: TinyUSB keeps only the
-			   newest of the SETUPs queued for its task, so a SET_LINE_CODING that arrives
-			   before the task has run would make it skip SET_CONFIGURATION. The device then
-			   stays unconfigured, stalls SET_LINE_CODING and the enumeration stops. */
+            /* Wait for SETUP status to complete; TinyUSB doesn't queue setups and failing
+                to wait short circuits the configuration step and stalls the fake CDC enumeration. */
 			if (!f4xx_usb_cdc_ack_status_in(s)) {
 				break;
 			}
