@@ -22,6 +22,8 @@ usb_stm_packet_next(const char *status, uint32_t len, uint32_t pcnt) "status %s 
 usb_stm_attach(void *port) "port %p"
 usb_stm_attach_speed(const char *speed) "%s-speed device attached"
 usb_stm_detach(void *port) "port %p"
+usb_stm_vbus(int on, int has_dev) "VBUS %d, device on port %d"
+usb_stm_attach_delayed(void) "VBUS on: device attaches"
 usb_stm_child_detach(void *port, void *child) "port %p child %p"
 usb_stm_wakeup(void *port) "port %p"
 usb_stm_async_packet_complete(void *port, void *pkt, uint32_t chan, void *dev, uint32_t ep, const char *dir, uint32_t len) "port %p packet %p ch %d dev %p ep %d %s len %d"

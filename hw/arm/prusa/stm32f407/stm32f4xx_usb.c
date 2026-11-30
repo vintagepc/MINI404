@@ -618,6 +618,9 @@ struct STM32F4xxUSBState {
     QEMUTimer *eof_timer;
     QEMUTimer *frame_timer;
     QEMUTimer *cdc_timer;
+    QEMUTimer *vbus_timer;
+    bool vbus_off;
+    uint32_t vbus_on_delay_ms;
     QEMUBH *async_bh;
     int64_t sof_time;
     int64_t usb_frame_time;
@@ -2011,6 +2014,52 @@ static void STM32F4xx_detach(USBPort *port)
     STM32F4xx_raise_global_irq(s, GINTSTS_PRTINT | GINTSTS_DISCONNINT);
 }
 
+/*
+ * Port power switch (the board's VBUS GPIO, active low on the Buddy boards).
+ * Cutting VBUS unpowers the device, so it disconnects; restoring it connects the device again
+ * after it has powered up. The FW's USB recovery (usbh_power_cycle) relies on this.
+ */
+static void STM32F4xx_vbus_on_timer(void *opaque)
+{
+    STM32F4xxUSBState *s = opaque;
+    USBDevice *dev = s->uport.dev;
+
+    if (!s->vbus_off && dev && dev->attached && dev->state == USB_STATE_NOTATTACHED) {
+        trace_usb_stm_attach_delayed();
+        usb_attach(&s->uport);
+    }
+}
+
+static void STM32F4xx_vbus_off(void *opaque, int n, int level)
+{
+    STM32F4xxUSBState *s = opaque;
+    USBDevice *dev = s->uport.dev;
+    bool off = level != 0;
+
+    trace_usb_stm_vbus(!off, dev != NULL);
+    if (off == s->vbus_off) {
+        return;
+    }
+    s->vbus_off = off;
+    if (off) {
+        timer_del(s->vbus_timer);
+        if (dev && dev->attached && dev->state != USB_STATE_NOTATTACHED) {
+            /* The unpowered device drops whatever it was doing. */
+            for (int i = 0; i < STM32F4xx_NB_CHAN; i++) {
+                STM32F4xxPacket *p = &s->packet[i];
+                if (p->async == STM32F4xx_ASYNC_INFLIGHT) {
+                    usb_cancel_packet(&p->packet);
+                    p->async = STM32F4xx_ASYNC_NONE;
+                }
+                p->needs_service = false;
+            }
+            usb_detach(&s->uport);
+        }
+    } else {
+        timer_mod(s->vbus_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->vbus_on_delay_ms);
+    }
+}
+
 static void STM32F4xx_child_detach(USBPort *port, USBDevice *child)
 {
     trace_usb_stm_child_detach(port, child);
@@ -2042,6 +2091,12 @@ static void STM32F4xx_async_packet_complete(USBPort *port, USBPacket *packet)
     assert(port->index == 0);
     p = container_of(packet, STM32F4xxPacket, packet);
     dev = STM32F4xx_find_device(s, p->devadr);
+    if (dev == NULL) {
+        /* The device went away (detach or port reset) while this packet was in flight. */
+        p->async = STM32F4xx_ASYNC_NONE;
+        p->needs_service = false;
+        return;
+    }
     ep = usb_ep_get(dev, p->pid, p->epnum);
     trace_usb_stm_async_packet_complete(port, packet, p->index >> 3, dev,
                                          p->epnum, dirs[p->epdir], p->len);
@@ -2122,11 +2177,16 @@ static void STM32F4xx_work_bh(void *opaque)
         p = &s->packet[chan];
         if (p->needs_service) {
             dev = STM32F4xx_find_device(s, p->devadr);
+            if (dev == NULL) {
+                p->needs_service = false;
+                goto next_chan;
+            }
             ep = usb_ep_get(dev, p->pid, p->epnum);
             trace_usb_stm_work_bh_service(s->next_chan, chan, dev, p->epnum);
             STM32F4xx_handle_packet(s, p->devadr, dev, ep, p->index, true);
             found = true;
         }
+next_chan:
         if (++chan == STM32F4xx_NB_CHAN) {
             chan = 0;
         }
@@ -3329,6 +3389,7 @@ static void STM32F4xx_realize(DeviceState *dev, Error **errp)
     s->eof_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, STM32F4xx_frame_boundary, s);
     s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, STM32F4xx_work_timer, s);
     s->cdc_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, STM32F4xx_cdc_helper, s);
+    s->vbus_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, STM32F4xx_vbus_on_timer, s);
     s->async_bh = qemu_bh_new(STM32F4xx_work_bh, s);
 
     if (s->disable_sofi)
@@ -3350,6 +3411,9 @@ static void STM32F4xx_init(Object *obj)
 {
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     STM32F4xxUSBState *s = STM32F4xx_USB(obj);
+
+    /* Created here, not in realize: the boards wire it before the SoC realizes its peripherals. */
+    qdev_init_gpio_in_named(DEVICE(obj), STM32F4xx_vbus_off, "vbus-off", 1);
 
     CHECK_ALIGN(sizeof(s->hreg1), sizeof(s->hreg_chan), "hreg_raw");
 	CHECK_TYPEDEF_u32(REGDEF_NAME(usb, hreg),HCCHAR);
@@ -3469,6 +3533,8 @@ static const Property STM32F4xx_usb_properties[] = {
 	DEFINE_PROP_LINK("ccm-memory", STM32F4xxUSBState, ccm_mr, TYPE_MEMORY_REGION, MemoryRegion*),
     DEFINE_PROP_BOOL("disable_sof_interrupt", STM32F4xxUSBState, disable_sofi, false),
     DEFINE_PROP_UINT32("cdc_baud", STM32F4xxUSBState, cdc_baud, 57600),
+    /* Time from VBUS on to the device connecting (a USB stick's power-up). */
+    DEFINE_PROP_UINT32("vbus_on_delay_ms", STM32F4xxUSBState, vbus_on_delay_ms, 150),
 };
 
 static void STM32F4xx_class_init(ObjectClass *klass, const void *data)

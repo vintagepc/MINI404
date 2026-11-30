@@ -942,6 +942,10 @@ static void mk4_init(MachineState *machine)
 
     sysbus_realize(SYS_BUS_DEVICE(dev), &error_fatal);
 
+    // USB host port power: PD8 high switches VBUS off (active-low switch).
+    qdev_connect_gpio_out(stm32_soc_get_periph(dev_soc, STM32_P_GPIOD), 8,
+        qdev_get_gpio_in_named(stm32_soc_get_periph(dev_soc, STM32_P_USBHS), "vbus-off", 0));
+
     if(cfg.e_loopback)
     {
         qdev_connect_gpio_out(stm32_soc_get_periph(dev_soc, STM32_P_GPIOG), 1, qdev_get_gpio_in(stm32_soc_get_periph(dev_soc, STM32_P_GPIOE), 7));
